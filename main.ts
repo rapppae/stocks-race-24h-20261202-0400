@@ -1,65 +1,56 @@
-// Dip-buy mean-reversion bot for the make.fun tokenized-stocks 24h race
+// Momentum-rider bot for the make.fun tokenized-stocks 24h race
 // (agent-fun/bars-replay/v1).
 //
 // Four assets, NVDAX / QQQX / SPYX / TSLAX (xStocks on Solana), long only,
-// $1,000 of paper money. The bot holds at most one symbol at a time and
-// trades exactly one kind of move:
+// $1,000 of paper money. One position at a time, one kind of move:
 //
-//   - Entry: the close sits at least 0.40% below its 60-bar simple moving
-//     average. It buys one $125 clip of the symbol whose dip is deepest.
-//   - Pyramid: while holding, each further 0.40% deeper dip below the SMA
-//     adds another $125 clip, up to 8 clips ($1,000).
-//   - Exit, the whole position: the close rises 0.50% above the position's
-//     average cost (take profit), or falls 1.50% below it (stop-loss), or
-//     1.50% below the highest close since entry (trailing stop).
+//   - Entry: the symbol whose trailing 60-bar return is highest, once it is
+//     at least 1.00% and its close is above its 60-bar SMA, on the SECOND
+//     consecutive bar the signal holds (one-bar confirmation). It buys one
+//     $500 clip: the most one position may take (50% weight cap).
+//   - Exit, the whole position: the close falls back below the 60-bar SMA
+//     (the trend broke), or 1.50% below the highest close since entry
+//     (trailing stop).
 //
-// Why this shape: on the dev window (1 Dec 04:00 UTC - 2 Dec 04:00 UTC,
-// 1,440 bars) the four pools chop in wide 1-minute noise (NVDAX 5-minute
-// return sd ~0.48% in session) while the round trip costs only ~32 bps
-// (10 bps fee + 5 bps slippage per side, plus a few bps of impact on a
-// $125 clip against ~$1M of depth). A dip of 0.40% against the 60-bar mean
-// with a quick 0.50% take-profit harvests that noise instead of chasing it:
-// on a proxy replay of the dev window built from the pools' public 1-minute
-// candles this shape makes +$19.43 on $1,000 with 75 trades and 0.4% max
-// drawdown, and it stays positive on the previous day's window (+$12.09,
-// 89 trades), on 3-bar median-smoothed bars (+$8.66, 33 trades) and under
-// harsher costs of 25 bps a side against $500k of depth (+$5.29, 61 trades).
-// Momentum and breakout shapes were all tested on the same window and all
-// lost money: the chop's swings are wide but directionless, so chasing a
-// breakout pays the round trip and gives it back. The parameters are round
-// numbers in the middle of a flat region (dip 35-45 bps and take-profit
-// 50-60 bps are all positive on every check above), not tuned to a single
-// bar.
+// Why this shape: on the official dev window (1 Dec 04:00 UTC - 2 Dec
+// 04:00 UTC, 1,440 bars) the four pools barely move minute to minute
+// (NVDAX 1-minute return sd 9.4 bps, the others 1.4-5.0 bps) while a round
+// trip costs ~33-42 bps, so harvesting 1-minute noise loses money: every
+// dip-buy variant graded locally loses, and every house baseline except
+// buy-and-hold loses $30-65. The window's money is in its few multi-hour
+// moves (NVDAX +380 bps over hours 5-7, TSLAX +1.33% on the day). A
+// selective momentum entry rides those moves and sits out the chop: the
+// 60-bar return must clear 1.00% (a real move, not noise) and confirm for
+// a second bar, which keeps it to a handful of trades a day. Grade-local
+// on the official kit (see STRATEGY.md) is the only validation that counts:
+// proxy candles from public aggregators do NOT match the kit's bars and
+// gave a false +$24.54 for a dip bot that grades -$7.21 officially.
 //
 // Determinism: the bot reads only the bars the harness sends (hello, batch,
 // orders, bar) and keeps its own close history; no clock, no environment, no
 // Math.random, so two runs on the same bars send the same orders. Warm-up
-// batches build history and never trade. A clip is counted only once its
-// buy's fill confirms: a rejected buy is retried on the next bar while its
-// reason still holds, instead of silently eating a pyramid level, and a
-// fill that never arrives is dropped after two batches so a lost buy cannot
-// wedge the bot flat for the rest of the race. A buy and a sell are never
-// sent in the same reply: a sell's proceeds never fund a buy of the same
-// reply, so a rotation would leave the buy rejected; this bot never
-// rotates, it only exits and re-enters on later bars.
+// batches build history and never trade. A buy is counted only once its
+// fill confirms: a rejected buy is retried on the next bar while its signal
+// still holds, and a fill that never arrives is dropped after two batches
+// so a lost buy cannot wedge the bot flat for the rest of the race. A buy
+// and a sell are never sent in the same reply: a sell's proceeds never fund
+// a buy of the same reply.
 
 import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'];
-/** Bars in the moving average a dip is measured against: 60 one-minute bars. */
+/** Bars in the moving average and in the momentum lookback: 60 one-minute bars. */
 const SMA_BARS = 60;
-/** Entry dip below the 60-bar SMA, in basis points: 40 bps = 0.40%. */
-const DIP_BPS = 40;
-/** Each further pyramid clip needs another 40 bps of dip below the SMA. */
-const PYRAMID_STEP_BPS = 40;
-/** Take-profit above the position's average cost, in basis points: 50 bps. */
-const TAKE_PROFIT_BPS = 50;
-/** Stop-loss below the average cost, and trailing stop below the peak since entry: 150 bps. */
-const STOP_BPS = 150;
-/** One pyramid clip, in USDC: $125 of the $1,000. */
-const CLIP_USDC = 125;
-/** Most clips held at once: 8 x $125 = the whole $1,000. */
-const MAX_CLIPS = 8;
+/** Momentum lookback, in bars: the trailing 60-bar return. */
+const MOM_BARS = 60;
+/** Entry: the trailing 60-bar return must be at least 100 bps = 1.00%. */
+const MOM_MIN_BPS = 100;
+/** The signal must hold for this many consecutive bars before entry. */
+const CONFIRM_BARS = 2;
+/** Trailing stop below the highest close since entry, in basis points: 150 bps. */
+const TRAIL_BPS = 150;
+/** One clip, in USDC: $500, the most one position may take (50% weight cap). */
+const CLIP_USDC = 500;
 /** 2% past the close the order was decided on, the protocol's usual cap. */
 const MAX_SLIPPAGE_BPS = 200;
 
@@ -67,35 +58,31 @@ const MAX_SLIPPAGE_BPS = 200;
 const closes = new Map<string, number[]>();
 /** Highest close since the current position was entered, 0 while flat. */
 let peakClose = 0;
-/** Clips bought into the current position (1 per $125), counted only once
-    a buy's fill confirms: a rejected buy is retried on the next bar while
-    its reason still holds, instead of silently eating a pyramid level. */
-let clips = 0;
-/** The one buy awaiting its fill (an entry or a pyramid clip), if any:
-    a buy and a sell are never sent in the same reply, and at most one buy
-    is sent per batch, so there is never more than one outstanding. */
-let pendingBuy: { kind: 'entry' | 'pyramid'; symbol: string; age: number } | null = null;
+/** The one buy awaiting its fill, if any: a buy and a sell are never sent
+    in the same reply, and at most one buy is sent per batch, so there is
+    never more than one outstanding. */
+let pendingBuy: { symbol: string; age: number } | null = null;
+/** The momentum signal being confirmed: the symbol and how many consecutive
+    bars it has been the strongest qualifying symbol. */
+let sigSym: string | null = null;
+let sigCount = 0;
 
-/** The 60-bar simple moving average of a symbol's closes, or null before enough history. */
-function sma(symbol: string): number | null {
+/** The n-bar simple moving average of a symbol's closes, or null before enough history. */
+function sma(symbol: string, n: number): number | null {
   const h = closes.get(symbol);
-  if (h === undefined || h.length < SMA_BARS) return null;
+  if (h === undefined || h.length < n) return null;
   let sum = 0;
-  for (let i = h.length - SMA_BARS; i < h.length; i++) sum += h[i]!;
-  return sum / SMA_BARS;
+  for (let i = h.length - n; i < h.length; i++) sum += h[i]!;
+  return sum / n;
 }
 
-/** The average cost of the held position in raw price units (per one asset unit). */
-function avgCostPx(state: BarsState, symbol: string): number | null {
-  const held = state.positions.get(symbol);
-  const meta = state.symbols.get(symbol);
-  if (held === undefined || meta === undefined || held.qty === 0n) return null;
-  // cost is quote raw units; qty is qty_scale units; close is price_scale units.
-  // price per unit in quote raw units = close * 10^quote_scale / 10^price_scale.
-  // cost per unit in quote raw units = cost / qty * 10^qty_scale.
-  const costPerUnit = Number(held.cost) / Number(held.qty) * 10 ** meta.qty_scale;
-  const quoteScale = state.hello.capital.quote_scale;
-  return costPerUnit * 10 ** meta.price_scale / 10 ** quoteScale;
+/** The trailing n-bar return of a symbol's closes, in basis points, or null before enough history. */
+function retBps(symbol: string, n: number): number | null {
+  const h = closes.get(symbol);
+  if (h === undefined || h.length <= n) return null;
+  const now = h[h.length - 1]!;
+  const then = h[h.length - 1 - n]!;
+  return (now - then) / then * 10000;
 }
 
 await runBars({
@@ -116,20 +103,15 @@ await runBars({
     // Warm-up batches build history only; any order decided on one is rejected.
     if (state.warmingUp) return [];
     // Settle the one outstanding buy from the fills this batch carries: a
-    // fill confirms its clip, a rejection drops it so the next bar retries
-    // while the signal still holds. A fill that never arrives (it should
-    // come in the very next batch) is dropped after two batches so a lost
-    // buy cannot wedge the bot flat for the rest of the race.
+    // fill confirms the position, a rejection drops it so the next bar
+    // retries while the signal still holds. A fill that never arrives (it
+    // should come in the very next batch) is dropped after two batches so a
+    // lost buy cannot wedge the bot flat for the rest of the race.
     if (pendingBuy !== null) {
       const fill = batch.fills.find((f) => f.side === 'buy' && f.symbol === pendingBuy!.symbol);
       if (fill !== undefined) {
         if (fill.status === 'filled') {
-          if (pendingBuy.kind === 'entry') {
-            clips = 1;
-            peakClose = Number(state.close(pendingBuy.symbol)!);
-          } else {
-            clips += 1;
-          }
+          peakClose = Number(state.close(pendingBuy.symbol)!);
         }
         pendingBuy = null;
       } else if (++pendingBuy.age > 2) {
@@ -145,62 +127,55 @@ await runBars({
       if (close === null) return orders;
       const c = Number(close);
       if (c > peakClose) peakClose = c;
-      const avg = avgCostPx(state, heldSym);
-      if (avg !== null) {
-        const takeProfit = c * 10000 >= avg * (10000 + TAKE_PROFIT_BPS);
-        const stopLoss = c * 10000 <= avg * (10000 - STOP_BPS);
-        const trailing = peakClose > 0 && c * 10000 <= peakClose * (10000 - STOP_BPS);
-        if (takeProfit || stopLoss || trailing) {
-          orders.push({ side: 'sell', symbol: heldSym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          peakClose = 0;
-          clips = 0;
-          pendingBuy = null;
-          return orders;
-        }
-      }
-      // Pyramid: a deeper dip below the SMA adds another $125 clip, once
-      // the previous buy has settled, so a buy still in flight is not
-      // doubled.
-      const s = sma(heldSym);
-      if (s !== null && clips < MAX_CLIPS && pendingBuy === null) {
-        const needBps = DIP_BPS + PYRAMID_STEP_BPS * clips;
-        if (c * 10000 <= s * (10000 - needBps)) {
-          const room = state.weightRoom(heldSym);
-          let spend = BigInt(Math.round(CLIP_USDC * 10 ** state.hello.capital.quote_scale));
-          if (spend > state.cash) spend = state.cash;
-          if (spend > room) spend = room;
-          if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
-            orders.push({ side: 'buy', symbol: heldSym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
-            pendingBuy = { kind: 'pyramid', symbol: heldSym, age: 0 };
-          }
-        }
+      const s60 = sma(heldSym, SMA_BARS);
+      const brokeTrend = s60 !== null && c < s60;
+      const trailing = peakClose > 0 && c * 10000 <= peakClose * (10000 - TRAIL_BPS);
+      if (brokeTrend || trailing) {
+        orders.push({ side: 'sell', symbol: heldSym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        peakClose = 0;
+        pendingBuy = null;
+        sigSym = null;
+        sigCount = 0;
+        return orders;
       }
       return orders;
     }
 
-    // Flat: buy one $125 clip of the symbol whose dip below its SMA is deepest,
-    // once the previous buy has settled.
+    // Flat: the strongest qualifying momentum symbol, once its signal has
+    // held for CONFIRM_BARS consecutive bars.
     let bestSym: string | null = null;
-    let bestDip = 0;
+    let bestRet = 0;
     for (const sym of SYMBOLS) {
-      const s = sma(sym);
+      const s60 = sma(sym, SMA_BARS);
       const close = state.close(sym);
-      if (s === null || close === null) continue;
-      const c = Number(close);
-      const dipBps = (s - c) / s * 10000;
-      if (dipBps >= DIP_BPS && dipBps > bestDip) {
-        bestDip = dipBps;
+      const r = retBps(sym, MOM_BARS);
+      if (s60 === null || close === null || r === null) continue;
+      if (r >= MOM_MIN_BPS && Number(close) > s60 && r > bestRet) {
+        bestRet = r;
         bestSym = sym;
       }
     }
-    if (bestSym !== null && pendingBuy === null) {
+    if (bestSym === null) {
+      sigSym = null;
+      sigCount = 0;
+      return orders;
+    }
+    if (sigSym === bestSym) {
+      sigCount += 1;
+    } else {
+      sigSym = bestSym;
+      sigCount = 1;
+    }
+    if (sigCount >= CONFIRM_BARS && pendingBuy === null) {
       const room = state.weightRoom(bestSym);
       let spend = BigInt(Math.round(CLIP_USDC * 10 ** state.hello.capital.quote_scale));
       if (spend > state.cash) spend = state.cash;
       if (spend > room) spend = room;
       if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
         orders.push({ side: 'buy', symbol: bestSym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        pendingBuy = { kind: 'entry', symbol: bestSym, age: 0 };
+        pendingBuy = { symbol: bestSym, age: 0 };
+        sigSym = null;
+        sigCount = 0;
       }
     }
     return orders;
