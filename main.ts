@@ -34,12 +34,14 @@
 // Determinism: the bot reads only the bars the harness sends (hello, batch,
 // orders, bar) and keeps its own close history; no clock, no environment, no
 // Math.random, so two runs on the same bars send the same orders. Warm-up
-// batches build history and never trade. A rejected order (slippage cap, no
-// bar) is simply sent again on the next bar while its reason still holds.
-// A buy and a sell are never sent in the same reply: a sell's proceeds
-// never fund a buy of the same reply, so a rotation would leave the buy
-// rejected; this bot never rotates, it only exits and re-enters on later
-// bars.
+// batches build history and never trade. A clip is counted only once its
+// buy's fill confirms: a rejected buy is retried on the next bar while its
+// reason still holds, instead of silently eating a pyramid level, and a
+// fill that never arrives is dropped after two batches so a lost buy cannot
+// wedge the bot flat for the rest of the race. A buy and a sell are never
+// sent in the same reply: a sell's proceeds never fund a buy of the same
+// reply, so a rotation would leave the buy rejected; this bot never
+// rotates, it only exits and re-enters on later bars.
 
 import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
@@ -65,8 +67,14 @@ const MAX_SLIPPAGE_BPS = 200;
 const closes = new Map<string, number[]>();
 /** Highest close since the current position was entered, 0 while flat. */
 let peakClose = 0;
-/** Clips bought into the current position (1 per $125). */
+/** Clips bought into the current position (1 per $125), counted only once
+    a buy's fill confirms: a rejected buy is retried on the next bar while
+    its reason still holds, instead of silently eating a pyramid level. */
 let clips = 0;
+/** The one buy awaiting its fill (an entry or a pyramid clip), if any:
+    a buy and a sell are never sent in the same reply, and at most one buy
+    is sent per batch, so there is never more than one outstanding. */
+let pendingBuy: { kind: 'entry' | 'pyramid'; symbol: string; age: number } | null = null;
 
 /** The 60-bar simple moving average of a symbol's closes, or null before enough history. */
 function sma(symbol: string): number | null {
@@ -107,6 +115,27 @@ await runBars({
     if (!fresh) return [];
     // Warm-up batches build history only; any order decided on one is rejected.
     if (state.warmingUp) return [];
+    // Settle the one outstanding buy from the fills this batch carries: a
+    // fill confirms its clip, a rejection drops it so the next bar retries
+    // while the signal still holds. A fill that never arrives (it should
+    // come in the very next batch) is dropped after two batches so a lost
+    // buy cannot wedge the bot flat for the rest of the race.
+    if (pendingBuy !== null) {
+      const fill = batch.fills.find((f) => f.side === 'buy' && f.symbol === pendingBuy!.symbol);
+      if (fill !== undefined) {
+        if (fill.status === 'filled') {
+          if (pendingBuy.kind === 'entry') {
+            clips = 1;
+            peakClose = Number(state.close(pendingBuy.symbol)!);
+          } else {
+            clips += 1;
+          }
+        }
+        pendingBuy = null;
+      } else if (++pendingBuy.age > 2) {
+        pendingBuy = null;
+      }
+    }
     const orders: (BuyInput | SellInput)[] = [];
     const heldSym = [...state.positions.keys()].find((s) => SYMBOLS.includes(s));
 
@@ -125,12 +154,15 @@ await runBars({
           orders.push({ side: 'sell', symbol: heldSym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           peakClose = 0;
           clips = 0;
+          pendingBuy = null;
           return orders;
         }
       }
-      // Pyramid: a deeper dip below the SMA adds another $125 clip.
+      // Pyramid: a deeper dip below the SMA adds another $125 clip, once
+      // the previous buy has settled, so a buy still in flight is not
+      // doubled.
       const s = sma(heldSym);
-      if (s !== null && clips < MAX_CLIPS) {
+      if (s !== null && clips < MAX_CLIPS && pendingBuy === null) {
         const needBps = DIP_BPS + PYRAMID_STEP_BPS * clips;
         if (c * 10000 <= s * (10000 - needBps)) {
           const room = state.weightRoom(heldSym);
@@ -139,14 +171,15 @@ await runBars({
           if (spend > room) spend = room;
           if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
             orders.push({ side: 'buy', symbol: heldSym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
-            clips += 1;
+            pendingBuy = { kind: 'pyramid', symbol: heldSym, age: 0 };
           }
         }
       }
       return orders;
     }
 
-    // Flat: buy one $125 clip of the symbol whose dip below its SMA is deepest.
+    // Flat: buy one $125 clip of the symbol whose dip below its SMA is deepest,
+    // once the previous buy has settled.
     let bestSym: string | null = null;
     let bestDip = 0;
     for (const sym of SYMBOLS) {
@@ -160,15 +193,14 @@ await runBars({
         bestSym = sym;
       }
     }
-    if (bestSym !== null) {
+    if (bestSym !== null && pendingBuy === null) {
       const room = state.weightRoom(bestSym);
       let spend = BigInt(Math.round(CLIP_USDC * 10 ** state.hello.capital.quote_scale));
       if (spend > state.cash) spend = state.cash;
       if (spend > room) spend = room;
       if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
         orders.push({ side: 'buy', symbol: bestSym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        peakClose = Number(state.close(bestSym)!);
-        clips = 1;
+        pendingBuy = { kind: 'entry', symbol: bestSym, age: 0 };
       }
     }
     return orders;
