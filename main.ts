@@ -49,6 +49,11 @@ const MOM_MIN_BPS = 100;
 const CONFIRM_BARS = 2;
 /** Trailing stop below the highest close since entry, in basis points: 150 bps. */
 const TRAIL_BPS = 150;
+/** Stop-loss below the position's average cost, in basis points: 50 bps.
+    Cuts a false momentum spike fast; 40 bps is too tight (stops the real
+    ride out and re-enters badly) and 75 bps never fires before the
+    trend-break exit. */
+const STOP_BPS = 50;
 /** One clip, in USDC: $500, the most one position may take (50% weight cap). */
 const CLIP_USDC = 500;
 /** 2% past the close the order was decided on, the protocol's usual cap. */
@@ -83,6 +88,16 @@ function retBps(symbol: string, n: number): number | null {
   const now = h[h.length - 1]!;
   const then = h[h.length - 1 - n]!;
   return (now - then) / then * 10000;
+}
+
+/** The average cost of the held position in raw price units (per one asset unit). */
+function avgCostPx(state: BarsState, symbol: string): number | null {
+  const held = state.positions.get(symbol);
+  const meta = state.symbols.get(symbol);
+  if (held === undefined || meta === undefined || held.qty === 0n) return null;
+  const costPerUnit = Number(held.cost) / Number(held.qty) * 10 ** meta.qty_scale;
+  const quoteScale = state.hello.capital.quote_scale;
+  return costPerUnit * 10 ** meta.price_scale / 10 ** quoteScale;
 }
 
 await runBars({
@@ -130,7 +145,9 @@ await runBars({
       const s60 = sma(heldSym, SMA_BARS);
       const brokeTrend = s60 !== null && c < s60;
       const trailing = peakClose > 0 && c * 10000 <= peakClose * (10000 - TRAIL_BPS);
-      if (brokeTrend || trailing) {
+      const avg = avgCostPx(state, heldSym);
+      const stopLoss = avg !== null && c * 10000 <= avg * (10000 - STOP_BPS);
+      if (brokeTrend || trailing || stopLoss) {
         orders.push({ side: 'sell', symbol: heldSym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         peakClose = 0;
         pendingBuy = null;
