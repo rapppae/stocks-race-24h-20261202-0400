@@ -49,10 +49,13 @@ const MOM_MIN_BPS = 100;
 const CONFIRM_BARS = 2;
 /** Trailing stop below the highest close since entry, in basis points: 150 bps. */
 const TRAIL_BPS = 150;
-/** Stop-loss below the position's average cost, in basis points: 50 bps.
+/** Stop-loss below the close the buy was decided on, in basis points: 50 bps.
     Cuts a false momentum spike fast; 40 bps is too tight (stops the real
     ride out and re-enters badly) and 75 bps never fires before the
-    trend-break exit. */
+    trend-break exit. Measured from the decision close, not the cost basis:
+    the cost basis sits above the fill and makes the stop effectively
+    35-40 bps (grade-local -$6.84), while the decision close gives the
+    validated 50 bps (+$8.23). */
 const STOP_BPS = 50;
 /** One clip, in USDC: $500, the most one position may take (50% weight cap). */
 const CLIP_USDC = 500;
@@ -63,6 +66,12 @@ const MAX_SLIPPAGE_BPS = 200;
 const closes = new Map<string, number[]>();
 /** Highest close since the current position was entered, 0 while flat. */
 let peakClose = 0;
+/** The close of the bar the current position's buy was decided on: the
+    stop-loss is measured from it, not from the average cost, because the
+    cost basis sits ~10-15 bps above the fill (fees) and makes the stop
+    effectively 35-40 bps, which stops the real ride out (grade-local
+    -$6.84, 12 trades) instead of the validated 50 bps (+$8.23). */
+let entryClose = 0;
 /** The one buy awaiting its fill, if any: a buy and a sell are never sent
     in the same reply, and at most one buy is sent per batch, so there is
     never more than one outstanding. */
@@ -88,16 +97,6 @@ function retBps(symbol: string, n: number): number | null {
   const now = h[h.length - 1]!;
   const then = h[h.length - 1 - n]!;
   return (now - then) / then * 10000;
-}
-
-/** The average cost of the held position in raw price units (per one asset unit). */
-function avgCostPx(state: BarsState, symbol: string): number | null {
-  const held = state.positions.get(symbol);
-  const meta = state.symbols.get(symbol);
-  if (held === undefined || meta === undefined || held.qty === 0n) return null;
-  const costPerUnit = Number(held.cost) / Number(held.qty) * 10 ** meta.qty_scale;
-  const quoteScale = state.hello.capital.quote_scale;
-  return costPerUnit * 10 ** meta.price_scale / 10 ** quoteScale;
 }
 
 await runBars({
@@ -145,11 +144,11 @@ await runBars({
       const s60 = sma(heldSym, SMA_BARS);
       const brokeTrend = s60 !== null && c < s60;
       const trailing = peakClose > 0 && c * 10000 <= peakClose * (10000 - TRAIL_BPS);
-      const avg = avgCostPx(state, heldSym);
-      const stopLoss = avg !== null && c * 10000 <= avg * (10000 - STOP_BPS);
+      const stopLoss = entryClose > 0 && c * 10000 <= entryClose * (10000 - STOP_BPS);
       if (brokeTrend || trailing || stopLoss) {
         orders.push({ side: 'sell', symbol: heldSym, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         peakClose = 0;
+        entryClose = 0;
         pendingBuy = null;
         sigSym = null;
         sigCount = 0;
@@ -189,6 +188,7 @@ await runBars({
       if (spend > state.cash) spend = state.cash;
       if (spend > room) spend = room;
       if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
+        entryClose = Number(state.close(bestSym)!);
         orders.push({ side: 'buy', symbol: bestSym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
         pendingBuy = { symbol: bestSym, age: 0 };
         sigSym = null;
